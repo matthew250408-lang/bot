@@ -1,6 +1,16 @@
 """
 Commandes admin pour gérer les abonnements Premium.
 Réservées exclusivement au propriétaire principal du bot.
+
+Groupe /premium-admin :
+  grant-guild     — Accorder Premium à un serveur
+  revoke-guild    — Révoquer Premium d'un serveur
+  generate-code   — Générer un code cadeau/promo pour un utilisateur
+  sync-roles      — Re-synchroniser les rôles Discord Premium (serveur support)
+  check-roles     — Diagnostiquer les IDs de rôles Premium
+
+Commande publique :
+  /premium-status — Voir le statut Premium du serveur courant
 """
 import logging
 from datetime import datetime, timedelta, timezone
@@ -18,18 +28,44 @@ from utils.premium import (
     revoke_premium,
     get_record,
     get_guild_tier,
+    SUPPORT_GUILD_ID,
+    PREMIUM_ROLE_ID,
+    PREMIUM_PLUS_ROLE_ID,
 )
 from utils.premium_roles import sync_user_roles, sync_all_users
+from utils.premium_codes import generate_code
 
 logger = logging.getLogger(__name__)
 
-# Seul ce user ID peut utiliser les commandes /premium-admin (le propriétaire principal du bot).
-# OWNER_IDS reste utilisé pour d'autres privilèges globaux.
 PREMIUM_ADMIN_USER_ID = 1140296215469240401
+
+TIER_CHOICES = [
+    app_commands.Choice(name="💎 Premium", value=TIER_PREMIUM),
+    app_commands.Choice(name="👑 Premium+", value=TIER_PREMIUM_PLUS),
+]
+
+DURATION_CHOICES = [
+    app_commands.Choice(name="7 jours (essai)", value=7),
+    app_commands.Choice(name="30 jours (1 mois)", value=30),
+    app_commands.Choice(name="90 jours (3 mois)", value=90),
+    app_commands.Choice(name="365 jours (1 an)", value=365),
+    app_commands.Choice(name="À vie (lifetime)", value=0),
+]
+
+
+def _fmt_duration(days: int | None) -> str:
+    if days is None or days <= 0:
+        return "à vie"
+    if days % 365 == 0:
+        n = days // 365
+        return f"{n} an" + ("s" if n > 1 else "")
+    if days % 30 == 0:
+        n = days // 30
+        return f"{n} mois"
+    return f"{days} jour" + ("s" if days > 1 else "")
 
 
 def _format_record(record: dict | None, fallback_tier: str) -> str:
-    """Formatte un enregistrement Premium pour affichage."""
     if not record:
         return f"{TIER_LABELS.get(fallback_tier, fallback_tier)} (gratuit)"
     tier = record.get("tier", fallback_tier)
@@ -46,7 +82,7 @@ def _format_record(record: dict | None, fallback_tier: str) -> str:
 
 
 class PremiumAdminCog(commands.Cog):
-    """Cog admin Premium: grant / revoke / status."""
+    """Cog admin Premium : grant-guild, revoke-guild, generate-code, sync-roles, check-roles."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -65,7 +101,6 @@ class PremiumAdminCog(commands.Cog):
 
     @staticmethod
     async def _safe_send(interaction: discord.Interaction, **kwargs):
-        """Envoie une réponse même si l'interaction a déjà été deferred ou a expiré."""
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(ephemeral=True, **kwargs)
@@ -82,16 +117,16 @@ class PremiumAdminCog(commands.Cog):
         default_permissions=discord.Permissions(administrator=True),
     )
 
+    # ──────────────────────────────────────────────────────────────
+    # grant-guild : accorder Premium à un serveur
+    # ──────────────────────────────────────────────────────────────
     @premium_admin.command(name="grant-guild", description="Accorder Premium à un serveur entier")
     @app_commands.describe(
         guild_id="ID du serveur (vide = serveur actuel)",
         tier="Niveau d'abonnement",
         days="Durée en jours (vide = à vie)",
     )
-    @app_commands.choices(tier=[
-        app_commands.Choice(name="💎 Premium", value=TIER_PREMIUM),
-        app_commands.Choice(name="👑 Premium+", value=TIER_PREMIUM_PLUS),
-    ])
+    @app_commands.choices(tier=TIER_CHOICES)
     async def grant_guild(
         self,
         interaction: discord.Interaction,
@@ -122,13 +157,12 @@ class PremiumAdminCog(commands.Cog):
             expires=expires,
             granted_by=interaction.user.id,
         )
-        # Sync immédiat du rôle Discord du sponsor dans le serveur de support
         applied_tier = await sync_user_roles(self.bot, interaction.user.id)
         duration_text = f"pendant **{days} jours**" if days else "**à vie**"
         role_status = (
             f"\n🏷️ Rôle Discord mis à jour → **{TIER_LABELS.get(applied_tier, applied_tier)}**"
             if applied_tier else
-            "\n⚠️ Rôle Discord non synchronisé — causes possibles : pas membre du serveur de support, bot sans permission `Gérer les rôles`, ou ID du rôle Premium/Premium+ incorrect dans `utils/premium.py`."
+            "\n⚠️ Rôle Discord non synchronisé (bot absent du serveur de support ou permission `Gérer les rôles` manquante)."
         )
         embed = discord.Embed(
             title="✅ Premium serveur accordé",
@@ -141,6 +175,9 @@ class PremiumAdminCog(commands.Cog):
         await self._safe_send(interaction, embed=embed)
         logger.info(f"Premium {tier.value} accordé au serveur {target_guild_id} par {interaction.user.id}")
 
+    # ──────────────────────────────────────────────────────────────
+    # revoke-guild : révoquer Premium d'un serveur
+    # ──────────────────────────────────────────────────────────────
     @premium_admin.command(name="revoke-guild", description="Révoquer Premium d'un serveur")
     @app_commands.describe(guild_id="ID du serveur (vide = serveur actuel)")
     async def revoke_guild(self, interaction: discord.Interaction, guild_id: str | None = None):
@@ -159,7 +196,6 @@ class PremiumAdminCog(commands.Cog):
             await self._safe_send(interaction, content="❌ Aucun serveur cible spécifié.")
             return
 
-        # Récupère le sponsor AVANT révocation (pour pouvoir lui retirer son rôle après)
         existing_record = get_record(target_guild_id, "guild")
         former_sponsor_id = None
         if existing_record:
@@ -173,7 +209,6 @@ class PremiumAdminCog(commands.Cog):
         removed = revoke_premium(target_guild_id, target_type="guild")
         role_status = ""
         if removed and former_sponsor_id:
-            # Re-sync le sponsor : si c'était son seul Premium, son rôle saute
             new_tier = await sync_user_roles(self.bot, former_sponsor_id)
             if new_tier:
                 role_status = f"\n🏷️ Rôle Discord du sponsor `{former_sponsor_id}` mis à jour → **{TIER_LABELS.get(new_tier, new_tier)}**."
@@ -191,104 +226,85 @@ class PremiumAdminCog(commands.Cog):
             )
         await self._safe_send(interaction, embed=embed)
 
+    # ──────────────────────────────────────────────────────────────
+    # generate-code : générer un code cadeau/promo
+    # ──────────────────────────────────────────────────────────────
     @premium_admin.command(
-        name="grant-user",
-        description="Offrir un essai gratuit / Premium à un utilisateur précis (sans serveur cible)",
+        name="generate-code",
+        description="Générer un code Premium cadeau/promo pour un utilisateur",
     )
     @app_commands.describe(
-        user_id="ID de l'utilisateur Discord",
-        tier="Niveau d'abonnement",
-        days="Durée en jours (vide = à vie)",
+        tier="Niveau Premium offert par ce code",
+        duree="Durée du Premium accordé (à vie = lifetime)",
+        destinataire="L'utilisateur qui verra le code via /code premium",
+        valable_jours="Combien de jours le code reste valable sans utilisation (défaut : 90)",
+        note="Note interne (raison, occasion…)",
     )
-    @app_commands.choices(tier=[
-        app_commands.Choice(name="💎 Premium", value=TIER_PREMIUM),
-        app_commands.Choice(name="👑 Premium+", value=TIER_PREMIUM_PLUS),
-    ])
-    async def grant_user(
+    @app_commands.choices(tier=TIER_CHOICES, duree=DURATION_CHOICES)
+    async def generate_code_cmd(
         self,
         interaction: discord.Interaction,
-        user_id: str,
         tier: app_commands.Choice[str],
-        days: int | None = None,
+        duree: app_commands.Choice[int],
+        destinataire: discord.User,
+        valable_jours: int = 90,
+        note: str = "",
     ):
         if not await self._check_owner(interaction):
             return
-        try:
-            await interaction.response.defer(ephemeral=True)
-        except discord.NotFound:
-            return
-        try:
-            target_user_id = int(user_id)
-        except ValueError:
-            await self._safe_send(interaction, content="❌ ID utilisateur invalide.")
-            return
 
-        expires = datetime.now(timezone.utc) + timedelta(days=days) if days else None
-        grant_premium(
-            target_id=target_user_id,
-            target_type="user",
+        duration_days = duree.value if duree.value > 0 else None
+        code = generate_code(
             tier=tier.value,
-            expires=expires,
-            granted_by=interaction.user.id,
+            duration_days=duration_days,
+            created_by=interaction.user.id,
+            recipient_user_id=destinataire.id,
+            expires_in_days=valable_jours if valable_jours > 0 else None,
+            note=note or None,
         )
-        # Sync immédiat du rôle de l'utilisateur récepteur dans le serveur de support
-        applied_tier = await sync_user_roles(self.bot, target_user_id)
-        duration_text = f"pendant **{days} jours** (essai)" if days else "**à vie**"
-        role_status = (
-            f"\n🏷️ Rôle Discord posé → **{TIER_LABELS.get(applied_tier, applied_tier)}**"
-            if applied_tier and applied_tier != "free" else
-            "\n⚠️ Rôle Discord non synchronisé (l'utilisateur n'est pas membre du serveur de support, ou le bot n'a pas la permission `Gérer les rôles`). Le rôle sera posé automatiquement dès qu'il rejoindra le serveur."
-        )
+        if not code:
+            await interaction.response.send_message(
+                "❌ Impossible de générer un code (DB indisponible ?).", ephemeral=True
+            )
+            return
+
+        tier_label = TIER_LABELS.get(tier.value, tier.value)
+        duration_label = _fmt_duration(duration_days)
         embed = discord.Embed(
-            title="✅ Premium utilisateur accordé",
+            title="✅ Code Premium généré",
             description=(
-                f"L'utilisateur <@{target_user_id}> a maintenant **{TIER_LABELS[tier.value]}** {duration_text}."
-                f"{role_status}"
+                f"**Code** : `{code}`\n"
+                f"**Tier** : {tier_label}\n"
+                f"**Durée Premium** : {duration_label}\n"
+                f"**Destinataire** : {destinataire.mention}\n"
+                f"**Validité du code** : {valable_jours} jour(s)\n"
+                + (f"**Note** : {note}\n" if note else "")
+                + "\nLe destinataire peut désormais le voir via `/code premium`."
             ),
-            color=0x34d399,
+            color=0x10b981,
+            timestamp=datetime.now(timezone.utc),
         )
-        await self._safe_send(interaction, embed=embed)
-        logger.info(f"Premium {tier.value} accordé à user {target_user_id} par {interaction.user.id} (durée: {days or 'lifetime'})")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @premium_admin.command(
-        name="revoke-user",
-        description="Révoquer le Premium d'un utilisateur précis (essai expiré, etc.)",
-    )
-    @app_commands.describe(user_id="ID de l'utilisateur Discord")
-    async def revoke_user(self, interaction: discord.Interaction, user_id: str):
-        if not await self._check_owner(interaction):
-            return
         try:
-            await interaction.response.defer(ephemeral=True)
-        except discord.NotFound:
-            return
-        try:
-            target_user_id = int(user_id)
-        except ValueError:
-            await self._safe_send(interaction, content="❌ ID utilisateur invalide.")
-            return
-
-        removed = revoke_premium(target_user_id, target_type="user")
-        # Re-sync : si cet user n'a plus aucun Premium (ni perso ni sponsor), son rôle saute
-        new_tier = await sync_user_roles(self.bot, target_user_id)
-        role_status = (
-            f"\n🏷️ Rôle Discord mis à jour → **{TIER_LABELS.get(new_tier, new_tier)}**."
-            if new_tier else ""
-        )
-        if removed:
-            embed = discord.Embed(
-                title="🗑️ Premium utilisateur révoqué",
-                description=f"<@{target_user_id}> n'a plus son Premium personnel.{role_status}",
-                color=0xef4444,
+            dm_embed = discord.Embed(
+                title="🎁 Tu as reçu un code Premium Miaouscle !",
+                description=(
+                    f"**Code** : `{code}`\n"
+                    f"**Tier** : {tier_label}\n"
+                    f"**Durée** : {duration_label}\n\n"
+                    "Pour l'utiliser : `/code utiliser` sur un de tes serveurs."
+                ),
+                color=0xa855f7,
+                timestamp=datetime.now(timezone.utc),
             )
-        else:
-            embed = discord.Embed(
-                title="ℹ️ Aucun Premium personnel",
-                description=f"<@{target_user_id}> n'avait pas de Premium personnel actif (peut encore être sponsor d'un serveur Premium).{role_status}",
-                color=0x6b7280,
-            )
-        await self._safe_send(interaction, embed=embed)
+            await destinataire.send(embed=dm_embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
 
+    # ──────────────────────────────────────────────────────────────
+    # sync-roles : re-sync rôles Premium (serveur support)
+    # ──────────────────────────────────────────────────────────────
     @premium_admin.command(
         name="sync-roles",
         description="Re-synchroniser les rôles Premium de tous les sponsors dans le serveur de support",
@@ -312,14 +328,65 @@ class PremiumAdminCog(commands.Cog):
         )
         await self._safe_send(interaction, embed=embed)
 
+    # ──────────────────────────────────────────────────────────────
+    # check-roles : diagnostiquer les IDs de rôles
+    # ──────────────────────────────────────────────────────────────
+    @premium_admin.command(
+        name="check-roles",
+        description="Vérifie les IDs des rôles Premium dans le serveur de support",
+    )
+    async def check_roles(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.NotFound:
+            return
+
+        support_guild = self.bot.get_guild(SUPPORT_GUILD_ID)
+        if support_guild is None:
+            await self._safe_send(
+                interaction,
+                content=f"❌ Serveur de support (`{SUPPORT_GUILD_ID}`) introuvable — le bot n'y est peut-être pas.",
+            )
+            return
+
+        role_premium = support_guild.get_role(PREMIUM_ROLE_ID)
+        role_premium_plus = support_guild.get_role(PREMIUM_PLUS_ROLE_ID)
+
+        lines = [
+            f"**Serveur de support :** `{support_guild.name}` (`{SUPPORT_GUILD_ID}`)\n",
+            f"**Rôle Premium** (`{PREMIUM_ROLE_ID}`) : "
+            + (f"✅ **{role_premium.name}**" if role_premium else "❌ **INTROUVABLE** — ID incorrect ou rôle supprimé"),
+            f"**Rôle Premium+** (`{PREMIUM_PLUS_ROLE_ID}`) : "
+            + (f"✅ **{role_premium_plus.name}**" if role_premium_plus else "❌ **INTROUVABLE** — ID incorrect ou rôle supprimé"),
+        ]
+
+        premium_like_roles = [r for r in support_guild.roles if "premium" in r.name.lower()]
+        if premium_like_roles:
+            lines.append("\n**Rôles contenant « premium » dans le serveur :**")
+            for r in premium_like_roles:
+                lines.append(f"• `{r.id}` — **{r.name}**")
+        else:
+            lines.append("\n⚠️ Aucun rôle avec « premium » dans le nom trouvé sur ce serveur.")
+
+        if not role_premium or not role_premium_plus:
+            lines.append("\n⚠️ Corrige les IDs dans `utils/premium.py` puis redémarre le bot.")
+        else:
+            lines.append("\n✅ Les deux rôles sont correctement configurés.")
+
+        embed = discord.Embed(
+            title="🔍 Diagnostic Rôles Premium",
+            description="\n".join(lines),
+            color=0x34d399 if (role_premium and role_premium_plus) else 0xef4444,
+        )
+        await self._safe_send(interaction, embed=embed)
+
+    # ──────────────────────────────────────────────────────────────
+    # /premium-status : commande publique (statut du serveur courant)
+    # ──────────────────────────────────────────────────────────────
     @app_commands.command(name="premium-status", description="Voir le statut Premium de ce serveur")
     async def premium_status(self, interaction: discord.Interaction):
-        """Commande publique: affiche le statut Premium du serveur courant.
-
-        Le Premium fonctionne uniquement par serveur. Les `OWNER_IDS` du bot
-        ne bénéficient d'aucun privilège Premium — uniquement de l'accès aux
-        commandes d'administration internes.
-        """
         if not interaction.guild:
             await self._safe_send(
                 interaction,
@@ -347,7 +414,7 @@ class PremiumAdminCog(commands.Cog):
         if is_owner:
             embed.add_field(
                 name="👑 Compte propriétaire du bot",
-                value="Tu as accès aux commandes `/premium-admin` (gestion interne). Cela n'octroie pas de Premium au serveur.",
+                value="Tu as accès aux commandes `/premium-admin`. Cela n'octroie pas de Premium au serveur.",
                 inline=False,
             )
 
@@ -359,58 +426,6 @@ class PremiumAdminCog(commands.Cog):
             await self._safe_send(interaction, embed=embed, view=view)
         else:
             await self._safe_send(interaction, embed=embed)
-
-
-    @premium_admin.command(name="check-roles", description="Vérifie les IDs des rôles Premium dans le serveur de support")
-    async def check_roles(self, interaction: discord.Interaction):
-        if not await self._check_owner(interaction):
-            return
-        try:
-            await interaction.response.defer(ephemeral=True)
-        except discord.NotFound:
-            return
-
-        from utils.premium import SUPPORT_GUILD_ID, PREMIUM_ROLE_ID, PREMIUM_PLUS_ROLE_ID
-
-        support_guild = self.bot.get_guild(SUPPORT_GUILD_ID)
-        if support_guild is None:
-            await self._safe_send(interaction, content=f"❌ Serveur de support (`{SUPPORT_GUILD_ID}`) introuvable — le bot n'y est peut-être pas.")
-            return
-
-        role_premium = support_guild.get_role(PREMIUM_ROLE_ID)
-        role_premium_plus = support_guild.get_role(PREMIUM_PLUS_ROLE_ID)
-
-        lines = [
-            f"**Serveur de support :** `{support_guild.name}` (`{SUPPORT_GUILD_ID}`)\n",
-            f"**Rôle Premium** (`{PREMIUM_ROLE_ID}`) : "
-            + (f"✅ **{role_premium.name}**" if role_premium else f"❌ **INTROUVABLE** — l'ID est incorrect ou le rôle a été supprimé"),
-            f"**Rôle Premium+** (`{PREMIUM_PLUS_ROLE_ID}`) : "
-            + (f"✅ **{role_premium_plus.name}**" if role_premium_plus else f"❌ **INTROUVABLE** — l'ID est incorrect ou le rôle a été supprimé"),
-        ]
-
-        # Lister tous les rôles du serveur dont le nom contient "premium"
-        premium_like_roles = [
-            r for r in support_guild.roles
-            if "premium" in r.name.lower()
-        ]
-        if premium_like_roles:
-            lines.append("\n**Rôles contenant « premium » dans le serveur :**")
-            for r in premium_like_roles:
-                lines.append(f"• `{r.id}` — **{r.name}**")
-        else:
-            lines.append("\n⚠️ Aucun rôle avec « premium » dans le nom trouvé sur ce serveur.")
-
-        if not role_premium or not role_premium_plus:
-            lines.append("\n⚠️ Corrige les IDs dans `utils/premium.py` (`PREMIUM_ROLE_ID` / `PREMIUM_PLUS_ROLE_ID`) puis redémarre le bot.")
-        else:
-            lines.append("\n✅ Les deux rôles sont correctement configurés.")
-
-        embed = discord.Embed(
-            title="🔍 Diagnostic Rôles Premium",
-            description="\n".join(lines),
-            color=0x34d399 if (role_premium and role_premium_plus) else 0xef4444,
-        )
-        await self._safe_send(interaction, embed=embed)
 
 
 async def setup(bot: commands.Bot) -> None:
