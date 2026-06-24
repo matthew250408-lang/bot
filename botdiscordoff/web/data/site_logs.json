@@ -464,5 +464,11 @@
     "details": "L'administrateur matix s'est connecté au panel de contrôle.",
     "log_type": "security",
     "timestamp": "2026-06-24T07:11:35.001872"
+  },
+  "1782292432939": {
+    "action": "Connexion Admin",
+    "details": "L'administrateur matix s'est connecté au panel de contrôle.",
+    "log_type": "security",
+    "timestamp": "2026-06-24T09:13:52.939961"
   }
 }
