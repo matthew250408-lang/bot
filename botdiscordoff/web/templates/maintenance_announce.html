@@ -159,7 +159,7 @@
     <div class="section-card">
         <h2>{{ section.title }}</h2>
         <ul>
-            {% for item in section.items %}
+            {% for item in section['items'] %}
             <li><span>{{ item | safe }}</span></li>
             {% endfor %}
         </ul>
