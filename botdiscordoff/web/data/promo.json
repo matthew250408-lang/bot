@@ -1,0 +1,12 @@
+{
+  "active": true,
+  "label": "🏷️ Promotion",
+  "end_time": "2026-06-24T10:00:00+00:00",
+  "items": [
+    {
+      "plan": "premium",
+      "billing": "monthly",
+      "promo_cents": 100
+    }
+  ]
+}
